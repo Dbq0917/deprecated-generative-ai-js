@@ -137,6 +137,19 @@ export interface StartChatParams extends BaseParams {
    * This is the name of a `CachedContent` and not the cache object itself.
    */
   cachedContent?: string;
+  /**
+   * Maximum number of complete conversation rounds included in each
+   * request. A round is one user turn together with the model answer and
+   * any tool calls/responses that belong to it. Rounds are removed from
+   * the oldest first, so a question is never separated from its answer.
+   */
+  historyMaxRounds?: number;
+  /**
+   * Maximum estimated token count of the history included in each
+   * request. Complete rounds are removed from the oldest first until the
+   * budget fits; a single round that exceeds the budget is kept whole.
+   */
+  historyMaxTokens?: number;
 }
 
 /**
@@ -190,6 +203,20 @@ export interface RequestOptions {
    */
   timeout?: number;
   /**
+   * Retry policy for transient failures (network errors, request aborts
+   * caused by timeouts, and retryable HTTP statuses such as 429/5xx).
+   *
+   * - `undefined` or `false`: no automatic retries (the default).
+   * - `true`: retry with the default policy.
+   * - an object: retry with the provided policy.
+   *
+   * Every attempt gets its own timeout and abort controller, so a timeout
+   * or failure of one attempt cannot cancel the later attempts. Explicit
+   * rejections with non-retryable statuses (for example 400/401/403/404)
+   * are not retried.
+   */
+  retry?: RetryOptions | boolean;
+  /**
    * Version of API endpoint to call (e.g. "v1" or "v1beta"). If not specified,
    * defaults to latest stable version.
    */
@@ -207,6 +234,49 @@ export interface RequestOptions {
    * Custom HTTP request headers.
    */
   customHeaders?: Headers | Record<string, string>;
+}
+
+/**
+ * Configuration for automatic retries of transient request failures.
+ * @public
+ */
+export interface RetryOptions {
+  /**
+   * Maximum number of additional attempts after the initial request.
+   * Defaults to 0 when a config object is provided without this field.
+   */
+  maxRetries?: number;
+  /**
+   * Base delay in milliseconds used for exponential backoff.
+   * Defaults to 200.
+   */
+  baseDelayMs?: number;
+  /**
+   * Maximum backoff delay in milliseconds. Defaults to 8000.
+   */
+  maxDelayMs?: number;
+  /**
+   * HTTP status codes that are retried. Defaults to
+   * `[408, 429, 500, 502, 503, 504]`. Statuses outside this list (such as
+   * 400, 401, 403 and 404) are explicit rejections and are never retried.
+   */
+  retryableStatusCodes?: number[];
+  /**
+   * Whether the backoff delay uses randomized jitter. Defaults to true.
+   */
+  jitter?: boolean;
+  /**
+   * Custom retry classifier. Receives the error and the 1-based number of
+   * the failed attempt. Return `true` to retry. When provided, its result
+   * is used instead of the built-in classification.
+   */
+  shouldRetry?: (error: unknown, attempt: number) => boolean;
+  /**
+   * Delay implementation. Defaults to a timer-based sleep; mainly useful
+   * for tests.
+   * @internal
+   */
+  sleep?: (delayMs: number) => Promise<void>;
 }
 
 /**

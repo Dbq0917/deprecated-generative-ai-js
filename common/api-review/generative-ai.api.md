@@ -88,6 +88,13 @@ export interface CachedContentBase {
 }
 
 // @public
+export interface ChatHistoryTrimOptions {
+    estimateTokens?: (round: Content[]) => number;
+    maxRounds?: number;
+    maxTokens?: number;
+}
+
+// @public
 export class ChatSession {
     constructor(apiKey: string, model: string, params?: StartChatParams, _requestOptions?: RequestOptions);
     getHistory(): Promise<Content[]>;
@@ -116,6 +123,9 @@ export interface CitationSource {
     // (undocumented)
     uri?: string;
 }
+
+// @public
+export function cloneChatHistory(history: Content[]): Content[];
 
 // @public
 export interface CodeExecutionResult {
@@ -244,6 +254,12 @@ export interface ErrorDetails {
     // (undocumented)
     reason?: string;
 }
+
+// @public
+export function estimateContentTokens(content: Content): number;
+
+// @public
+export function estimateHistoryTokens(history: Content[]): number;
 
 // @public
 export interface ExecutableCode {
@@ -627,6 +643,9 @@ export interface GroundingSupportSegment {
 }
 
 // @public
+export function groupHistoryIntoRounds(history: Content[]): Content[][];
+
+// @public
 export enum HarmBlockThreshold {
     BLOCK_LOW_AND_ABOVE = "BLOCK_LOW_AND_ABOVE",
     BLOCK_MEDIUM_AND_ABOVE = "BLOCK_MEDIUM_AND_ABOVE",
@@ -765,6 +784,7 @@ export interface RequestOptions {
     apiVersion?: string;
     baseUrl?: string;
     customHeaders?: Headers | Record<string, string>;
+    retry?: RetryOptions | boolean;
     timeout?: number;
 }
 
@@ -774,6 +794,18 @@ export type ResponseSchema = Schema;
 // @public
 export interface RetrievalMetadata {
     googleSearchDynamicRetrievalScore?: number;
+}
+
+// @public
+export interface RetryOptions {
+    baseDelayMs?: number;
+    jitter?: boolean;
+    maxDelayMs?: number;
+    maxRetries?: number;
+    retryableStatusCodes?: number[];
+    shouldRetry?: (error: unknown, attempt: number) => boolean;
+    // @internal
+    sleep?: (delayMs: number) => Promise<void>;
 }
 
 // @public
@@ -833,6 +865,8 @@ export interface StartChatParams extends BaseParams {
     cachedContent?: string;
     // (undocumented)
     history?: Content[];
+    historyMaxRounds?: number;
+    historyMaxTokens?: number;
     // (undocumented)
     systemInstruction?: string | Part | Content;
     // (undocumented)
@@ -891,6 +925,15 @@ export interface ToolConfig {
 export interface TopCandidates {
     candidates: LogprobsCandidate[];
 }
+
+// @public
+export function trimChatHistory(history: Content[], options: ChatHistoryTrimOptions): Content[];
+
+// @public
+export function trimHistoryToRounds(history: Content[], maxRounds: number): Content[];
+
+// @public
+export function trimHistoryToTokenLimit(history: Content[], maxTokens: number, estimateTokens?: (round: Content[]) => number): Content[];
 
 // @public
 export interface UsageMetadata {

@@ -24,6 +24,7 @@ export {
   Tool,
   CodeExecutionTool,
   SingleRequestOptions,
+  RetryOptions,
 } from "../requests";
 export * from "../content";
 export { FunctionCallingMode } from "../enums";

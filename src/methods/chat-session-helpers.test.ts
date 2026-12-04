@@ -15,10 +15,45 @@
  * limitations under the License.
  */
 
-import { isValidResponse, validateChatHistory } from "./chat-session-helpers";
+import {
+  cloneChatHistory,
+  estimateHistoryTokens,
+  groupHistoryIntoRounds,
+  isValidResponse,
+  trimChatHistory,
+  trimHistoryToRounds,
+  trimHistoryToTokenLimit,
+  validateChatHistory,
+} from "./chat-session-helpers";
 import { expect } from "chai";
 import { Content, GenerateContentResponse } from "../../types";
 import { GoogleGenerativeAIError } from "../errors";
+
+function roundHistory(): Content[] {
+  return [
+    { role: "user", parts: [{ text: "q1" }] },
+    {
+      role: "model",
+      parts: [{ functionCall: { name: "getWeather", args: { city: "BJ" } } }],
+    },
+    {
+      role: "function",
+      parts: [
+        {
+          functionResponse: {
+            name: "getWeather",
+            response: { temp: 20 },
+          },
+        },
+      ],
+    },
+    { role: "model", parts: [{ text: "a1" }] },
+    { role: "user", parts: [{ text: "q2" }] },
+    { role: "model", parts: [{ text: "a2" }] },
+    { role: "user", parts: [{ text: "q3" }] },
+    { role: "model", parts: [{ text: "a3" }] },
+  ];
+}
 
 describe("chat-session-helpers", () => {
   describe("validateChatHistory", () => {
@@ -149,6 +184,17 @@ describe("chat-session-helpers", () => {
         isValid: true,
       },
       {
+        // Two complete user/model rounds: the shape whole-round trimming
+        // must keep question and answer together.
+        history: [
+          { role: "user", parts: [{ text: "第一轮问题" }] },
+          { role: "model", parts: [{ text: "第一轮回答" }] },
+          { role: "user", parts: [{ text: "第二轮问题" }] },
+          { role: "model", parts: [{ text: "第二轮回答" }] },
+        ],
+        isValid: true,
+      },
+      {
         history: [
           { role: "model", parts: [{ text: "hi" }] },
           { role: "user", parts: [{ text: "hi" }] },
@@ -254,6 +300,133 @@ describe("chat-session-helpers", () => {
       it(testCase.name, () => {
         expect(isValidResponse(testCase.response)).to.eq(testCase.isValid);
       });
+    });
+  });
+
+  describe("history round helpers", () => {
+    it("cloneChatHistory returns an isolated deep copy", () => {
+      const history = roundHistory();
+      const clone = cloneChatHistory(history);
+      expect(clone).to.not.equal(history);
+      expect(clone).to.deep.equal(history);
+
+      clone.sort((a, b) => (a.role < b.role ? 1 : -1));
+      clone.push({ role: "user", parts: [{ text: "intruder" }] });
+      clone[0].parts[0].text = "mutated";
+      const nestedCall = clone[1].parts[0] as {
+        functionCall?: { args?: { city?: string } };
+      };
+      if (nestedCall.functionCall?.args) {
+        nestedCall.functionCall.args.city = "SH";
+      }
+
+      expect(history.map((content) => content.role)).to.deep.equal([
+        "user",
+        "model",
+        "function",
+        "model",
+        "user",
+        "model",
+        "user",
+        "model",
+      ]);
+      expect(history).to.have.length(8);
+      expect((history[0].parts[0] as { text: string }).text).to.equal("q1");
+      expect(
+        (
+          history[1].parts[0] as {
+            functionCall: { args: { city: string } };
+          }
+        ).functionCall.args.city,
+      ).to.equal("BJ");
+    });
+
+    it("groupHistoryIntoRounds keeps a tool chain inside its user round", () => {
+      const rounds = groupHistoryIntoRounds(roundHistory());
+      expect(rounds).to.have.length(3);
+      expect(rounds[0].map((content) => content.role)).to.deep.equal([
+        "user",
+        "model",
+        "function",
+        "model",
+      ]);
+      expect(rounds[1].map((content) => content.role)).to.deep.equal([
+        "user",
+        "model",
+      ]);
+      expect(rounds[2].map((content) => content.role)).to.deep.equal([
+        "user",
+        "model",
+      ]);
+    });
+
+    it("trimHistoryToRounds drops oldest whole rounds and never splits pairs", () => {
+      const history = roundHistory();
+      const trimmed = trimHistoryToRounds(history, 2);
+      expect(trimmed).to.have.length(4);
+      expect(trimmed.map((content) => content.role)).to.deep.equal([
+        "user",
+        "model",
+        "user",
+        "model",
+      ]);
+      expect((trimmed[0].parts[0] as { text: string }).text).to.equal("q2");
+      expect((trimmed[1].parts[0] as { text: string }).text).to.equal("a2");
+      expect((trimmed[2].parts[0] as { text: string }).text).to.equal("q3");
+      expect((trimmed[3].parts[0] as { text: string }).text).to.equal("a3");
+      validateChatHistory(trimmed);
+
+      const newestOnly = trimHistoryToRounds(history, 1);
+      expect(newestOnly.map((content) => content.parts[0])).to.deep.equal(
+        history.slice(6).map((content) => content.parts[0]),
+      );
+      expect(trimHistoryToRounds(history, 0)).to.deep.equal([]);
+      expect(trimHistoryToRounds(history, 100)).to.deep.equal(history.slice());
+      expect(history).to.have.length(8);
+    });
+
+    it("trimHistoryToTokenLimit removes oldest rounds until the budget fits", () => {
+      const history = roundHistory();
+      const countRoundTokens = (round: Content[]): number => round.length * 10;
+
+      const keepTwo = trimHistoryToTokenLimit(history, 40, countRoundTokens);
+      expect(keepTwo).to.have.length(4);
+      expect((keepTwo[0].parts[0] as { text: string }).text).to.equal("q2");
+      expect(
+        (keepTwo[keepTwo.length - 1].parts[0] as { text: string }).text,
+      ).to.equal("a3");
+      validateChatHistory(keepTwo);
+
+      const keepNewest = trimHistoryToTokenLimit(history, 35, countRoundTokens);
+      expect(keepNewest).to.have.length(2);
+      expect((keepNewest[0].parts[0] as { text: string }).text).to.equal("q3");
+
+      const oversizedRound = [
+        { role: "user", parts: [{ text: "x".repeat(1000) }] },
+        { role: "model", parts: [{ text: "y".repeat(1000) }] },
+      ] as Content[];
+      const keptWhole = trimHistoryToTokenLimit(
+        oversizedRound,
+        1,
+        estimateHistoryTokens,
+      );
+      expect(keptWhole).to.deep.equal(oversizedRound);
+    });
+
+    it("trimChatHistory composes round and token limits without mutating input", () => {
+      const history = roundHistory();
+      const trimmed = trimChatHistory(history, {
+        maxRounds: 2,
+        maxTokens: 30,
+        estimateTokens: (round) => round.length * 10,
+      });
+      expect(trimmed.map((content) => content.role)).to.deep.equal([
+        "user",
+        "model",
+      ]);
+      expect((trimmed[0].parts[0] as { text: string }).text).to.equal("q3");
+      expect(history).to.have.length(8);
+      expect(trimChatHistory(history, {})).to.have.length(8);
     });
   });
 });

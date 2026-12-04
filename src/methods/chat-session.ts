@@ -18,6 +18,7 @@
 import {
   Content,
   GenerateContentRequest,
+  GenerateContentResponse,
   GenerateContentResult,
   GenerateContentStreamResult,
   Part,
@@ -27,7 +28,12 @@ import {
 } from "../../types";
 import { formatNewContent } from "../requests/request-helpers";
 import { formatBlockErrorMessage } from "../requests/response-helpers";
-import { isValidResponse, validateChatHistory } from "./chat-session-helpers";
+import {
+  cloneChatHistory,
+  isValidResponse,
+  trimChatHistory,
+  validateChatHistory,
+} from "./chat-session-helpers";
 import { generateContent, generateContentStream } from "./generate-content";
 
 /**
@@ -55,7 +61,9 @@ export class ChatSession {
     this._apiKey = apiKey;
     if (params?.history) {
       validateChatHistory(params.history);
-      this._history = params.history;
+      // Keep an isolated copy: the caller's array (and any later sorting or
+      // mutation of it) must never become part of the session state.
+      this._history = cloneChatHistory(params.history);
     }
   }
 
@@ -63,10 +71,62 @@ export class ChatSession {
    * Gets the chat history so far. Blocked prompts are not added to history.
    * Blocked candidates are not added to history, nor are the prompts that
    * generated them.
+   *
+   * The returned array is a deep copy: sorting, splicing or mutating it
+   * (including nested parts) has no effect on the session's internal
+   * history or on later requests.
    */
   async getHistory(): Promise<Content[]> {
     await this._sendPromise;
-    return this._history;
+    return cloneChatHistory(this._history);
+  }
+
+  /**
+   * Builds the contents for the next request. The committed history is
+   * projected through whole-round trimming (oldest rounds first, never
+   * splitting a question from its answer), and the new user content is
+   * appended as the pending round. The internal history is never mutated.
+   */
+  private buildRequestContents(newContent: Content): Content[] {
+    const trimmedHistory = trimChatHistory(this._history, {
+      maxRounds: this.params?.historyMaxRounds,
+      maxTokens: this.params?.historyMaxTokens,
+    });
+    return [...trimmedHistory, newContent];
+  }
+
+  /**
+   * Commits one complete Q&A round atomically. Both the user content and
+   * the model response are pushed synchronously, and this only runs after
+   * the response (or the full aggregated stream) has finished. A failed,
+   * interrupted or blocked round is never committed, so a resend cannot
+   * duplicate the previous question.
+   */
+  private commitCompletedRound(
+    newContent: Content,
+    response: GenerateContentResponse,
+    caller: "sendMessage()" | "sendMessageStream()",
+  ): void {
+    if (!isValidResponse(response)) {
+      const blockErrorMessage = formatBlockErrorMessage(response);
+      if (blockErrorMessage) {
+        console.warn(
+          `${caller} was unsuccessful. ${blockErrorMessage}. Inspect response object for details.`,
+        );
+      }
+      return;
+    }
+    const responseContent: Content = {
+      parts: [],
+      // Response seems to come back without a role set.
+      role: "model",
+      ...response.candidates?.[0]?.content,
+    };
+    if (!responseContent.role) {
+      responseContent.role = "model";
+    }
+    this._history.push(newContent);
+    this._history.push(responseContent);
   }
 
   /**
@@ -90,7 +150,7 @@ export class ChatSession {
       toolConfig: this.params?.toolConfig,
       systemInstruction: this.params?.systemInstruction,
       cachedContent: this.params?.cachedContent,
-      contents: [...this._history, newContent],
+      contents: this.buildRequestContents(newContent),
     };
     const chatSessionRequestOptions: SingleRequestOptions = {
       ...this._requestOptions,
@@ -108,23 +168,7 @@ export class ChatSession {
         ),
       )
       .then((result) => {
-        if (isValidResponse(result.response)) {
-          this._history.push(newContent);
-          const responseContent: Content = {
-            parts: [],
-            // Response seems to come back without a role set.
-            role: "model",
-            ...result.response.candidates?.[0].content,
-          };
-          this._history.push(responseContent);
-        } else {
-          const blockErrorMessage = formatBlockErrorMessage(result.response);
-          if (blockErrorMessage) {
-            console.warn(
-              `sendMessage() was unsuccessful. ${blockErrorMessage}. Inspect response object for details.`,
-            );
-          }
-        }
+        this.commitCompletedRound(newContent, result.response, "sendMessage()");
         finalResult = result;
       })
       .catch((e) => {
@@ -158,7 +202,7 @@ export class ChatSession {
       toolConfig: this.params?.toolConfig,
       systemInstruction: this.params?.systemInstruction,
       cachedContent: this.params?.cachedContent,
-      contents: [...this._history, newContent],
+      contents: this.buildRequestContents(newContent),
     };
     const chatSessionRequestOptions: SingleRequestOptions = {
       ...this._requestOptions,
@@ -181,22 +225,9 @@ export class ChatSession {
       })
       .then((streamResult) => streamResult.response)
       .then((response) => {
-        if (isValidResponse(response)) {
-          this._history.push(newContent);
-          const responseContent = { ...response.candidates[0].content };
-          // Response seems to come back without a role set.
-          if (!responseContent.role) {
-            responseContent.role = "model";
-          }
-          this._history.push(responseContent);
-        } else {
-          const blockErrorMessage = formatBlockErrorMessage(response);
-          if (blockErrorMessage) {
-            console.warn(
-              `sendMessageStream() was unsuccessful. ${blockErrorMessage}. Inspect response object for details.`,
-            );
-          }
-        }
+        // Only reached once the aggregated stream promise resolves, i.e.
+        // the whole stream finished; the round is committed as a unit.
+        this.commitCompletedRound(newContent, response, "sendMessageStream()");
       })
       .catch((e) => {
         // Errors in streamPromise are already catchable by the user as

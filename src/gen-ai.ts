@@ -23,6 +23,16 @@ import { CachedContent, ModelParams, RequestOptions } from "../types";
 import { GenerativeModel } from "./models/generative-model";
 
 export { ChatSession } from "./methods/chat-session";
+export {
+  cloneChatHistory,
+  groupHistoryIntoRounds,
+  trimChatHistory,
+  trimHistoryToRounds,
+  trimHistoryToTokenLimit,
+  estimateContentTokens,
+  estimateHistoryTokens,
+} from "./methods/chat-session-helpers";
+export type { ChatHistoryTrimOptions } from "./methods/chat-session-helpers";
 export { GenerativeModel };
 
 /**

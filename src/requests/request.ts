@@ -22,6 +22,7 @@ import {
   GoogleGenerativeAIFetchError,
   GoogleGenerativeAIRequestInputError,
 } from "../errors";
+import { isRetryableError, resolveRetryOptions, withRetry } from "./retry";
 
 export const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com";
 
@@ -118,16 +119,23 @@ export async function constructModelRequest(
   stream: boolean,
   body: string,
   requestOptions: SingleRequestOptions,
-): Promise<{ url: string; fetchOptions: RequestInit }> {
+): Promise<{
+  url: string;
+  fetchOptions: RequestInit;
+  cleanup?: () => void;
+}> {
   const url = new RequestUrl(model, task, apiKey, stream, requestOptions);
+  const { fetchOptions: abortOptions, cleanup } =
+    buildFetchOptions(requestOptions);
   return {
     url: url.toString(),
     fetchOptions: {
-      ...buildFetchOptions(requestOptions),
+      ...abortOptions,
       method: "POST",
       headers: await getHeaders(url),
       body,
     },
+    cleanup,
   };
 }
 
@@ -141,15 +149,39 @@ export async function makeModelRequest(
   // Allows this to be stubbed for tests
   fetchFn = fetch,
 ): Promise<Response> {
-  const { url, fetchOptions } = await constructModelRequest(
-    model,
-    task,
-    apiKey,
-    stream,
-    body,
-    requestOptions,
+  const retryConfig = resolveRetryOptions(requestOptions.retry);
+  return withRetry(
+    async () => {
+      // Build a fresh URL/fetch options (and therefore a fresh timeout and
+      // AbortController) for every attempt. A timeout on one attempt must
+      // never abort the signal used by a later attempt.
+      const prepared = await constructModelRequest(
+        model,
+        task,
+        apiKey,
+        stream,
+        body,
+        requestOptions,
+      );
+      try {
+        return await makeRequest(prepared.url, prepared.fetchOptions, fetchFn);
+      } finally {
+        prepared.cleanup?.();
+      }
+    },
+    requestOptions.retry,
+    (error, attemptNumber) => {
+      // A signal supplied by the caller cancels the whole operation,
+      // including any pending retries.
+      if (requestOptions.signal?.aborted) {
+        return false;
+      }
+      if (retryConfig?.shouldRetry) {
+        return retryConfig.shouldRetry(error, attemptNumber);
+      }
+      return retryConfig ? isRetryableError(error, retryConfig) : false;
+    },
   );
-  return makeRequest(url, fetchOptions, fetchFn);
 }
 
 export async function makeRequest(
@@ -221,21 +253,36 @@ async function handleResponseNotOk(
 /**
  * Generates the request options to be passed to the fetch API.
  * @param requestOptions - The user-defined request options.
- * @returns The generated request options.
+ * @returns The fetch options and a cleanup function that clears the
+ * per-attempt timeout and detaches the external abort listener.
  */
-function buildFetchOptions(requestOptions?: SingleRequestOptions): RequestInit {
+function buildFetchOptions(requestOptions?: SingleRequestOptions): {
+  fetchOptions: RequestInit;
+  cleanup: () => void;
+} {
   const fetchOptions = {} as RequestInit;
   if (requestOptions?.signal !== undefined || requestOptions?.timeout >= 0) {
     const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     if (requestOptions?.timeout >= 0) {
-      setTimeout(() => controller.abort(), requestOptions.timeout);
+      timeoutId = setTimeout(() => controller.abort(), requestOptions.timeout);
     }
+    const onExternalAbort = (): void => {
+      controller.abort();
+    };
     if (requestOptions?.signal) {
-      requestOptions.signal.addEventListener("abort", () => {
-        controller.abort();
-      });
+      requestOptions.signal.addEventListener("abort", onExternalAbort);
     }
     fetchOptions.signal = controller.signal;
+    return {
+      fetchOptions,
+      cleanup: () => {
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+        }
+        requestOptions?.signal?.removeEventListener("abort", onExternalAbort);
+      },
+    };
   }
-  return fetchOptions;
+  return { fetchOptions, cleanup: () => {} };
 }

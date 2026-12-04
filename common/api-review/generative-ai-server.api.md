@@ -4,6 +4,8 @@
 
 ```ts
 
+/// <reference types="node" />
+
 // Warning: (ae-incompatible-release-tags) The symbol "ArraySchema" is marked as @public, but its signature references "BaseSchema" which is marked as @internal
 //
 // @public
@@ -30,8 +32,6 @@ export interface BooleanSchema extends BaseSchema {
     // (undocumented)
     type: typeof SchemaType.BOOLEAN;
 }
-
-/// <reference types="node" />
 
 // @public
 export interface CachedContent extends CachedContentBase {
@@ -478,11 +478,24 @@ export interface RequestOptions {
     apiVersion?: string;
     baseUrl?: string;
     customHeaders?: Headers | Record<string, string>;
+    retry?: RetryOptions | boolean;
     timeout?: number;
 }
 
 // @public
 export type ResponseSchema = Schema;
+
+// @public
+export interface RetryOptions {
+    baseDelayMs?: number;
+    jitter?: boolean;
+    maxDelayMs?: number;
+    maxRetries?: number;
+    retryableStatusCodes?: number[];
+    shouldRetry?: (error: unknown, attempt: number) => boolean;
+    // @internal
+    sleep?: (delayMs: number) => Promise<void>;
+}
 
 // @public
 export interface RpcStatus {
